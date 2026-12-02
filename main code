@@ -1,0 +1,749 @@
+/*
+  ============================================================================
+  SOUNDWATCH — VERSI MUDAH DIJELASKAN
+  Mendeteksi kepadatan lalu lintas dari SUARA jalan raya: LANCAR / PADAT / MACET
+  ============================================================================
+
+  CARA KERJA (5 langkah, diulang terus tiap 3 detik)
+
+    1. DENGAR   Mikrofon merekam 128 titik suara (32 milidetik) = 1 "frame".
+    2. PECAH    FFT memecah suara jadi daftar nada rendah sampai tinggi,
+                seperti prisma memecah cahaya jadi warna.
+    3. SARING   Nada rendah (< 375 Hz) dibuang. Frame yang mirip suara manusia
+                (teriakan, obrolan) dibuang karena bukan suara kendaraan.
+    4. UKUR     Dari frame yang bersih, tiap detik diambil 1 nilai kekerasan (dB).
+                Setelah 3 detik ada 3 nilai, lalu dihitung 5 "ciri" suara.
+    5. TEBAK    Ciri-ciri itu dibandingkan dengan "contoh" suara LANCAR, PADAT,
+                MACET. Yang paling mirip menang. Agar tidak gonta-ganti,
+                hasilnya dihaluskan (EMA), diberi rem (histeresis),
+                dan divoting dari 3 window terakhir.
+
+  HARDWARE (Arduino Uno/Nano)
+    - Mikrofon MAX4466 : OUT -> A3, VCC -> 3.3V (atau 5V), GND -> GND
+    - RTC DS3231 dan LCD I2C (0x27) : SDA -> A4, SCL -> A5, VCC -> 5V, GND -> GND
+    - LED : Hijau -> D7, Kuning -> D9, Merah -> D10
+*/
+
+// ============================================================================
+// BAGIAN A. PENGATURAN YANG BOLEH DIUBAH
+// ============================================================================
+
+// ---- A1. Setel jam RTC (ubah ke true sekali, upload, lalu kembalikan ke false)
+const bool SETEL_JAM = false;
+const int SET_TANGGAL = 2;
+const int SET_BULAN   = 12;
+const int SET_TAHUN   = 2026;
+const int SET_JAM     = 16;
+const int SET_MENIT   = 50;
+const int SET_DETIK   = 0;
+
+// ---- A2. Kalibrasi suara (angka-angka hasil percobaan)
+const float CAL_OFFSET_DB     = 44.0f;  // Penyesuaian pembacaan mikrofon ke satuan dB
+const float RMS_FLOOR         = 1.0f;   // Batas bawah agar hitungan log tidak error
+const float NOISE_FLOOR_DB    = 55.0f;  // Di bawah ini = jalan sepi, otomatis LANCAR
+const float QUIET_THRESH_DB   = 64.0f;  // Di bawah ini dianggap "hening di antara kendaraan"
+const float PEAK_FRAME_THRESH = 180.0f; // Energi frame di atas ini dihitung sebagai "lonjakan"
+
+// ---- A3. Penyaring suara manusia (turunkan VOICE_PEAK_RATIO ke 0.38 agar lebih ketat)
+const float VOICE_PEAK_RATIO  = 0.42f;  // Suara manusia punya puncak nada tajam; makin besar rasio, makin mirip manusia
+const float VOICE_MIN_MAG     = 18.0f;  // Suara terlalu pelan tidak dicek (supaya jalan sepi tidak ikut terblokir)
+
+// ============================================================================
+// BAGIAN B. PERALATAN
+// ============================================================================
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+#include <math.h>
+#include <avr/pgmspace.h>
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+RTC_DS3231 rtc;
+
+const uint8_t MIC_PIN        = A3;
+const uint8_t PIN_LED_HIJAU  = 7;
+const uint8_t PIN_LED_KUNING = 9;
+const uint8_t PIN_LED_MERAH  = 10;
+
+// ============================================================================
+// BAGIAN C. ANGKA TEKNIS (jarang perlu diubah)
+// ============================================================================
+
+// ---- C1. Pengambilan suara
+const uint16_t FFT_N            = 128;    // 128 titik per frame
+const uint16_t SAMPLE_PERIOD_US = 250;    // 1 titik tiap 250 mikrodetik = 4000 titik per detik
+const unsigned long EVAL_MS     = 3000UL; // Satu window = 3 detik
+const uint8_t  WIN              = 3;      // Memori 3 detik terakhir
+
+// ---- C2. "Nomor laci" frekuensi hasil FFT (tiap laci selebar 31,25 Hz)
+const uint8_t BIN_SUB_RUMB    = 2;   // 62,5 Hz    getaran rendah mesin
+const uint8_t BIN_VOCAL_START = 6;   // 187,5 Hz   awal pita suara manusia
+const uint8_t BIN_VOCAL_END   = 48;  // 1500 Hz    akhir pita suara manusia
+const uint8_t BIN_VEH_START   = 12;  // 375 Hz     awal pita kendaraan (di bawahnya dibuang)
+const uint8_t BIN_LOW_END     = 25;  // 781,25 Hz  pita rendah: mesin
+const uint8_t BIN_MID_END     = 44;  // 1375 Hz    pita tengah: ban dan lalu lintas
+const uint8_t BIN_VEH_END     = 63;  // 1968,75 Hz pita tinggi: gesekan dan klakson
+
+// ---- C3. Tiga kelas hasil tebakan
+enum KelasLaluLintas : uint8_t { LANCAR = 0, PADAT = 1, MACET = 2 };
+
+// ---- C4. "Contoh suara" tiap kelas untuk 5 ciri: {Leq, L90, dL, RMSSD, r_quiet}
+//   MU    = nilai tipikal ciri tersebut
+//   SIGMA = seberapa jauh nilai masih dianggap wajar
+//   WEIGHT = seberapa penting ciri itu (L90 paling penting, RMSSD berikutnya)
+const float MU[3][5] PROGMEM = {
+  { 67.9f, 59.5f, 15.0f, 4.2f, 0.55f },  // LANCAR
+  { 75.5f, 70.2f,  9.5f, 1.8f, 0.03f },  // PADAT
+  { 73.2f, 61.5f, 18.5f, 5.2f, 0.25f }   // MACET
+};
+const float SIGMA[3][5] PROGMEM = {
+  { 2.5f, 2.5f, 3.5f, 1.2f, 0.18f },
+  { 2.0f, 2.0f, 2.5f, 0.7f, 0.05f },
+  { 2.5f, 2.5f, 3.5f, 1.3f, 0.12f }
+};
+const float WEIGHT[5] PROGMEM = { 1.0f, 1.3f, 1.0f, 1.2f, 1.1f };
+
+// ---- C5. Penghalus keputusan
+const float BETA_EMA   = 0.55f;  // Seberapa cepat mengikuti data baru (makin besar makin cepat)
+const float HYSTERESIS = 0.12f;  // Kelas baru harus unggul sejauh ini baru boleh menggantikan
+
+// ---- C6. Tabel hitungan FFT (disimpan di memori program agar RAM hemat)
+// Tabel sinus (128 titik)
+const int16_t SIN_Q14[128] PROGMEM = {
+      0,   804,  1606,  2404,  3196,  3981,  4756,  5520,
+   6270,  7005,  7723,  8423,  9102,  9760, 10394, 11003,
+  11585, 12140, 12665, 13160, 13623, 14053, 14449, 14811,
+  15137, 15426, 15679, 15893, 16069, 16207, 16305, 16364,
+  16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426,
+  15137, 14811, 14449, 14053, 13623, 13160, 12665, 12140,
+  11585, 11003, 10394,  9760,  9102,  8423,  7723,  7005,
+   6270,  5520,  4756,  3981,  3196,  2404,  1606,   804,
+      0,  -804, -1606, -2404, -3196, -3981, -4756, -5520,
+  -6270, -7005, -7723, -8423, -9102, -9760,-10394,-11003,
+ -11585,-12140,-12665,-13160,-13623,-14053,-14449,-14811,
+ -15137,-15426,-15679,-15893,-16069,-16207,-16305,-16364,
+ -16384,-16364,-16305,-16207,-16069,-15893,-15679,-15426,
+ -15137,-14811,-14449,-14053,-13623,-13160,-12665,-12140,
+ -11585,-11003,-10394, -9760, -9102, -8423, -7723, -7005,
+  -6270, -5520, -4756, -3981, -3196, -2404, -1606,  -804
+};
+
+// Tabel Hamming (separuh simetris, 64 titik): "meredam ujung frame" agar hasil FFT lebih bersih
+const uint16_t HAMMING_Q15[64] PROGMEM = {
+   2621,  2630,  2658,  2704,  2769,  2852,  2953,  3072,
+   3209,  3364,  3536,  3726,  3932,  4155,  4394,  4649,
+   4919,  5204,  5503,  5816,  6142,  6480,  6830,  7191,
+   7563,  7944,  8334,  8733,  9139,  9551,  9970, 10394,
+  10821, 11252, 11686, 12121, 12556, 12992, 13426, 13858,
+  14288, 14713, 15134, 15549, 15958, 16359, 16752, 17137,
+  17511, 17875, 18228, 18569, 18897, 19211, 19512, 19798,
+  20069, 20324, 20563, 20786, 20991, 21179, 21349, 21501
+};
+
+// ============================================================================
+// BAGIAN D. "CATATAN" YANG DIINGAT PROGRAM
+// ============================================================================
+
+// Ruang kerja FFT (bagian nyata dan bagian imajiner dari tiap titik)
+int16_t vReal[FFT_N];
+int16_t vImag[FFT_N];
+
+// Nilai dB tiap frame bersih dalam 1 detik berjalan (untuk dicari mediannya)
+int16_t frameDb1s[32];
+
+// Riwayat 3 detik terakhir: 1 nilai dB (dikali 10) per detik
+uint16_t ring[WIN];
+uint8_t pos = 0;      // Posisi tulis berikutnya
+uint8_t filled = 0;   // Sudah berapa detik terisi
+
+// Keyakinan program terhadap tiap kelas, dan hasil tiap tahap penghalusan
+float belief[3]      = { 0.333f, 0.333f, 0.334f };
+bool beliefInit      = false;
+uint8_t emaState     = LANCAR;                  // Hasil setelah EMA + histeresis
+uint8_t voteBuf[3]   = { LANCAR, LANCAR, LANCAR };
+uint8_t voteIdx      = 0;
+uint8_t voteCount    = 0;
+uint8_t currentState = LANCAR;                  // Hasil akhir yang ditampilkan
+
+float latestDbVeh    = CAL_OFFSET_DB;           // dB kendaraan terbaru (untuk LCD)
+bool rtcReady        = false;
+bool sudahEvaluasi   = false;
+
+// Hasil pengolahan 1 frame (32 ms)
+struct HasilFrame {
+  float dbKendaraan;   // Kekerasan suara di pita kendaraan
+  float dbTotal;       // Kekerasan suara seluruh pita
+  float eTotal, eRendah, eTengah, eTinggi;  // Energi per pita
+  bool terpotong;      // Sinyal mikrofon mentok (terlalu keras)
+  bool suaraManusia;   // Terdeteksi mirip suara manusia
+};
+
+// Ringkasan 1 window (3 detik)
+struct RingkasanWindow {
+  float meanE, stdE;                        // Rata-rata dan sebaran energi
+  float meanRendah, meanTengah, meanTinggi; // Rata-rata energi per pita
+  float dbTotal3s;                          // dB seluruh pita selama 3 detik
+  uint16_t jumlahPuncak;                    // Berapa frame berlonjak
+  uint16_t frameSuaraDibuang;               // Berapa frame dibuang karena suara manusia
+  bool adaClipping;
+};
+
+const char* namaKelas(uint8_t c) {
+  if (c == LANCAR) return "LANCAR";
+  if (c == PADAT)  return "PADAT";
+  return "MACET";
+}
+
+// ============================================================================
+// LANGKAH 2. PECAH: FFT (mengubah suara jadi daftar nada)
+// Anggap sebagai "kotak hitam": masuk 128 titik suara, keluar 64 laci frekuensi.
+// Memakai angka bulat (bukan desimal) supaya cepat dan muat di Arduino Uno.
+// ============================================================================
+void hitungFFT() {
+  // Tahap 1: susun ulang urutan titik (syarat algoritma FFT)
+  uint16_t j = 0;
+  for (uint16_t i = 0; i < FFT_N - 1; i++) {
+    if (i < j) {
+      int16_t tr = vReal[i]; vReal[i] = vReal[j]; vReal[j] = tr;
+      int16_t ti = vImag[i]; vImag[i] = vImag[j]; vImag[j] = ti;
+    }
+    uint16_t k = FFT_N >> 1;
+    while (k <= j) {
+      j -= k;
+      k >>= 1;
+    }
+    j += k;
+  }
+
+  // Tahap 2: gabungkan pasangan titik berulang kali (2, 4, 8, ... 128 titik)
+  for (uint16_t len = 2; len <= FFT_N; len <<= 1) {
+    uint16_t halfLen = len >> 1;
+    uint16_t step    = FFT_N / len;
+
+    for (uint16_t i = 0; i < FFT_N; i += len) {
+      uint16_t angleIdx = 0;
+      for (uint16_t k = 0; k < halfLen; k++) {
+        int32_t wR = (int16_t)pgm_read_word(&SIN_Q14[(angleIdx + 32) & 127]);
+        int32_t wI = -(int16_t)pgm_read_word(&SIN_Q14[angleIdx & 127]);
+        angleIdx += step;
+
+        uint16_t evenIdx = i + k;
+        uint16_t oddIdx  = evenIdx + halfLen;
+
+        int32_t oddR = vReal[oddIdx];
+        int32_t oddI = vImag[oddIdx];
+
+        int16_t tR = (int16_t)((wR * oddR - wI * oddI) >> 14);
+        int16_t tI = (int16_t)((wR * oddI + wI * oddR) >> 14);
+
+        int16_t evenR = vReal[evenIdx];
+        int16_t evenI = vImag[evenIdx];
+
+        vReal[oddIdx]  = (evenR - tR) >> 1;
+        vImag[oddIdx]  = (evenI - tI) >> 1;
+        vReal[evenIdx] = (evenR + tR) >> 1;
+        vImag[evenIdx] = (evenI + tI) >> 1;
+      }
+    }
+  }
+}
+
+// Kekuatan satu laci frekuensi setelah FFT
+float kekuatanLaci(uint8_t laci) {
+  float r  = (float)vReal[laci];
+  float im = (float)vImag[laci];
+  return sqrt(r * r + im * im) * 0.125f;
+}
+
+// ============================================================================
+// LANGKAH 1. DENGAR: rekam 128 titik suara dari mikrofon (tepat 4000 titik/detik)
+// Mengembalikan true bila sinyal mentok (terlalu keras / terlalu pelan).
+// ============================================================================
+bool ambilSampel() {
+  unsigned long jadwal = micros();
+  bool terpotong = false;
+
+  for (uint16_t i = 0; i < FFT_N; i++) {
+    while ((long)(micros() - jadwal) < 0L) {
+      // Menunggu sampai tepat 250 mikrodetik berlalu
+    }
+    jadwal += SAMPLE_PERIOD_US;
+
+    int16_t raw = analogRead(MIC_PIN);
+    if (raw <= 2 || raw >= 1021) terpotong = true;
+    vReal[i] = raw;
+  }
+  return terpotong;
+}
+
+// Merapikan sinyal sebelum FFT:
+//  - membuang "tegangan diam" mikrofon (DC) agar tinggal getaran suaranya
+//  - menghitung kekerasan seluruh pita (dB total)
+//  - memakai jendela Hamming agar ujung frame tidak mengganggu hasil FFT
+float rapikanSinyal() {
+  int32_t jumlah = 0;
+  for (uint16_t i = 0; i < FFT_N; i++) jumlah += vReal[i];
+  int16_t rataDC = (int16_t)(jumlah / FFT_N);
+
+  uint32_t jumlahKuadrat = 0;
+  for (uint16_t i = 0; i < FFT_N; i++) {
+    int32_t ac = (int32_t)vReal[i] - rataDC;
+    jumlahKuadrat += (uint32_t)(ac * ac);
+
+    uint8_t sisi = (i < 64) ? i : (127 - i);
+    int32_t jendela = pgm_read_word(&HAMMING_Q15[sisi]);
+    vReal[i] = (int16_t)((ac * jendela) >> 11);
+    vImag[i] = 0;
+  }
+
+  float rms = sqrt((float)jumlahKuadrat / (float)FFT_N);
+  if (rms < RMS_FLOOR) rms = RMS_FLOOR;
+  return CAL_OFFSET_DB + 20.0f * log10(rms);
+}
+
+// ============================================================================
+// LANGKAH 3a. SARING: apakah frame ini mirip suara manusia?
+// Suara manusia punya beberapa puncak nada yang tajam (harmonisa), sedangkan
+// suara kendaraan lebih "menyebar". Jadi dicek: apakah 4 puncak tertinggi
+// mendominasi pita 187,5 - 1500 Hz? Getaran mesin (62,5 Hz) juga dicek agar
+// mesin yang bergemuruh tidak salah dikira manusia.
+// ============================================================================
+bool adalahSuaraManusia() {
+  float magSub = kekuatanLaci(BIN_SUB_RUMB);
+
+  float totalVokal = 0.0f;
+  float top1 = 0.0f, top2 = 0.0f, top3 = 0.0f, top4 = 0.0f;  // 4 puncak tertinggi
+
+  for (uint8_t b = BIN_VOCAL_START; b <= BIN_VOCAL_END; b++) {
+    float mag = kekuatanLaci(b);
+    totalVokal += mag;
+
+    if (mag > top1)      { top4 = top3; top3 = top2; top2 = top1; top1 = mag; }
+    else if (mag > top2) { top4 = top3; top3 = top2; top2 = mag; }
+    else if (mag > top3) { top4 = top3; top3 = mag; }
+    else if (mag > top4) { top4 = mag; }
+  }
+
+  float rasioPuncak = (totalVokal > 0.001f) ? ((top1 + top2 + top3 + top4) / totalVokal) : 0.0f;
+
+  return (totalVokal > VOICE_MIN_MAG)          // cukup keras untuk dicek
+      && (rasioPuncak > VOICE_PEAK_RATIO)      // puncaknya tajam
+      && (magSub < totalVokal * 0.18f);        // bukan getaran mesin
+}
+
+// ============================================================================
+// LANGKAH 3b. SARING: ambil hanya pita kendaraan (375 - 1968,75 Hz)
+// Hasilnya: kekerasan (dB) dan energi pita rendah / tengah / tinggi.
+// ============================================================================
+void hitungEnergiKendaraan(HasilFrame &h) {
+  h.eRendah = 0.0f;
+  h.eTengah = 0.0f;
+  h.eTinggi = 0.0f;
+  float jumlahKuadrat = 0.0f;
+
+  for (uint8_t b = BIN_VEH_START; b <= BIN_VEH_END; b++) {
+    float r  = (float)vReal[b];
+    float im = (float)vImag[b];
+    float magKuadrat = r * r + im * im;
+    jumlahKuadrat += magKuadrat;
+
+    float mag = sqrt(magKuadrat) * 0.125f;
+    if (b <= BIN_LOW_END)      h.eRendah += mag;
+    else if (b <= BIN_MID_END) h.eTengah += mag;
+    else                       h.eTinggi += mag;
+  }
+  h.eTotal = h.eRendah + h.eTengah + h.eTinggi;
+
+  float rms = sqrt(jumlahKuadrat / 48.91f);
+  if (rms < RMS_FLOOR) rms = RMS_FLOOR;
+  h.dbKendaraan = CAL_OFFSET_DB + 20.0f * log10(rms);
+}
+
+// Langkah 1 sampai 3 untuk satu frame 32 ms
+HasilFrame prosesSatuFrame() {
+  HasilFrame h;
+  h.terpotong    = ambilSampel();
+  h.dbTotal      = rapikanSinyal();
+  hitungFFT();
+  h.suaraManusia = adalahSuaraManusia();
+  hitungEnergiKendaraan(h);
+  return h;
+}
+
+// ============================================================================
+// LANGKAH 4a. UKUR: jadikan 1 detik = 1 angka dB
+// Dalam 1 detik ada ~30 frame bersih. Diambil NILAI TENGAH (median) supaya
+// bunyi sesaat (klakson, bunyi keras sekali) tidak merusak hasil.
+// ============================================================================
+float medianDb(int16_t *arr, uint8_t jumlah) {
+  if (jumlah == 0) return latestDbVeh;
+
+  // Urutkan dari kecil ke besar (cara sederhana: sisipkan satu per satu)
+  for (uint8_t i = 1; i < jumlah; i++) {
+    int16_t kunci = arr[i];
+    int8_t j = i - 1;
+    while (j >= 0 && arr[j] > kunci) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = kunci;
+  }
+  return (float)arr[jumlah / 2] * 0.1f;
+}
+
+// ============================================================================
+// TAMPILAN: LED dan LCD
+// ============================================================================
+void updateLED(uint8_t state) {
+  digitalWrite(PIN_LED_HIJAU,  state == LANCAR ? HIGH : LOW);
+  digitalWrite(PIN_LED_KUNING, state == PADAT  ? HIGH : LOW);
+  digitalWrite(PIN_LED_MERAH,  state == MACET  ? HIGH : LOW);
+}
+
+void updateLCD() {
+  char strDb[8];
+  dtostrf(latestDbVeh, 4, 1, strDb);
+
+  char barisAtas[17];
+  char barisBawah[17];
+
+  // Baris atas: status + dB (selama 3 detik pertama tampil hitung mundur WAIT)
+  if (!sudahEvaluasi) {
+    uint8_t sisaDetik = WIN - filled;
+    snprintf_P(barisAtas, sizeof(barisAtas), PSTR("WAIT %2us %5sdB"), sisaDetik, strDb);
+  } else {
+    snprintf_P(barisAtas, sizeof(barisAtas), PSTR("%-8s %5sdB"), namaKelas(currentState), strDb);
+  }
+
+  // Baris bawah: tanggal dan jam dari RTC
+  if (rtcReady) {
+    DateTime now = rtc.now();
+    if (Wire.getWireTimeoutFlag()) {
+      Wire.clearWireTimeoutFlag();
+      snprintf_P(barisBawah, sizeof(barisBawah), PSTR("RTC I2C ERROR   "));
+    } else {
+      snprintf_P(barisBawah, sizeof(barisBawah), PSTR("%02d/%02d/%04d %02d:%02d"),
+                 now.day(), now.month(), now.year(), now.hour(), now.minute());
+    }
+  } else {
+    snprintf_P(barisBawah, sizeof(barisBawah), PSTR("RTC GA KEDETEKSI"));
+  }
+
+  lcd.setCursor(0, 0);
+  lcd.print(barisAtas);
+  lcd.setCursor(0, 1);
+  lcd.print(barisBawah);
+}
+
+// Simpan angka dB 1 detik ke riwayat 3 detik, lalu segarkan LCD
+void simpanSatuDetik(uint8_t jumlahFrameBersih) {
+  float db = medianDb(frameDb1s, jumlahFrameBersih);
+  latestDbVeh = db;
+
+  int16_t dikaliSepuluh = (int16_t)(db * 10.0f + 0.5f);
+  if (dikaliSepuluh < 0) dikaliSepuluh = 0;
+
+  ring[pos] = (uint16_t)dikaliSepuluh;
+  pos = (pos + 1) % WIN;
+  if (filled < WIN) filled++;
+
+  updateLCD();
+}
+
+// ============================================================================
+// LANGKAH 4b. UKUR: dari 3 angka dB (3 detik) hitung 5 "ciri" suara
+//   Leq     = kekerasan rata-rata (dihitung dari energi, bukan rata-rata biasa)
+//   L90     = nilai TERENDAH (seberapa pelan saat jeda antar kendaraan)
+//   dL      = nilai TERTINGGI dikurangi TERENDAH (selisih ramai dan sepi)
+//   RMSSD   = seberapa besar loncatan dB dari detik ke detik
+//   r_quiet = porsi detik yang hening (di bawah QUIET_THRESH_DB)
+// ============================================================================
+void hitungFitur(float x[5]) {
+  float jumlahEnergi = 0.0f;
+  float jumlahSelisihKuadrat = 0.0f;
+  uint8_t detikHening = 0;
+  float terendah = 1e9f, tertinggi = -1e9f;
+  float dbSebelumnya = 0.0f;
+
+  for (uint8_t i = 0; i < WIN; i++) {
+    // Baca dari yang paling lama ke yang paling baru
+    float db = (float)ring[(pos + i) % WIN] * 0.1f;
+
+    jumlahEnergi += pow(10.0f, db / 10.0f);
+    if (db < QUIET_THRESH_DB) detikHening++;
+    if (db < terendah)  terendah = db;
+    if (db > tertinggi) tertinggi = db;
+
+    if (i > 0) {
+      float selisih = db - dbSebelumnya;
+      jumlahSelisihKuadrat += selisih * selisih;
+    }
+    dbSebelumnya = db;
+  }
+
+  x[0] = 10.0f * log10(jumlahEnergi / (float)WIN);          // Leq
+  x[1] = terendah;                                          // L90
+  x[2] = tertinggi - terendah;                              // dL
+  x[3] = sqrt(jumlahSelisihKuadrat / (float)(WIN - 1));     // RMSSD
+  x[4] = (float)detikHening / (float)WIN;                   // r_quiet
+}
+
+// ============================================================================
+// LANGKAH 5. TEBAK
+// ============================================================================
+
+// 5a. Seberapa MIRIP ciri-ciri sekarang dengan contoh tiap kelas?
+//     Makin jauh dari contoh, makin kecil skornya. Skor lalu diubah jadi
+//     persentase (jumlah ketiganya = 100%) memakai rumus "softmax".
+void hitungProbabilitas(const float x[5], float prob[3]) {
+  float skor[3];
+  float skorTertinggi = -1e30f;
+
+  for (uint8_t c = 0; c < 3; c++) {
+    float jarak2 = 0.0f;
+    for (uint8_t i = 0; i < 5; i++) {
+      float mu    = pgm_read_float(&MU[c][i]);
+      float sigma = pgm_read_float(&SIGMA[c][i]);
+      float bobot = pgm_read_float(&WEIGHT[i]);
+      float z = (x[i] - mu) / sigma;     // jarak dari contoh, dalam satuan "wajar"
+      jarak2 += bobot * z * z;
+    }
+    skor[c] = -0.5f * jarak2;
+    if (skor[c] > skorTertinggi) skorTertinggi = skor[c];
+  }
+
+  float total = 0.0f;
+  for (uint8_t c = 0; c < 3; c++) {
+    prob[c] = exp(skor[c] - skorTertinggi);
+    total += prob[c];
+  }
+  for (uint8_t c = 0; c < 3; c++) prob[c] /= total;
+}
+
+// 5b. EMA: campur data baru (55%) dengan keyakinan lama (45%) supaya tidak melompat-lompat
+void perbaruiBelief(const float prob[3]) {
+  if (!beliefInit) {
+    for (uint8_t c = 0; c < 3; c++) belief[c] = prob[c];
+    beliefInit = true;
+  } else {
+    for (uint8_t c = 0; c < 3; c++) {
+      belief[c] = BETA_EMA * prob[c] + (1.0f - BETA_EMA) * belief[c];
+    }
+  }
+}
+
+// 5c. Pilih kandidat: jalan sepi (Leq <= 55 dB) langsung LANCAR, selain itu yang keyakinannya tertinggi
+uint8_t pilihKandidat(float leq) {
+  if (leq <= NOISE_FLOOR_DB) return LANCAR;
+
+  uint8_t kandidat = 0;
+  for (uint8_t c = 1; c < 3; c++) {
+    if (belief[c] > belief[kandidat]) kandidat = c;
+  }
+  return kandidat;
+}
+
+// 5d. Histeresis ("rem"): ganti kelas hanya jika kandidat unggul jelas (> 0,12)
+void terapkanHisteresis(uint8_t kandidat) {
+  if (kandidat != emaState && (belief[kandidat] - belief[emaState]) > HYSTERESIS) {
+    emaState = kandidat;
+  }
+}
+
+// 5e. Voting: ambil kelas yang muncul minimal 2 kali dari 3 window terakhir.
+//     Jika ketiganya berbeda, status sebelumnya dipertahankan.
+void lakukanVoting() {
+  voteBuf[voteIdx] = emaState;
+  voteIdx = (voteIdx + 1) % 3;
+  if (voteCount < 3) voteCount++;
+
+  if (voteCount < 3) {
+    currentState = emaState;   // Belum cukup 3 window: pakai hasil terakhir apa adanya
+    return;
+  }
+
+  uint8_t hitung[3] = { 0, 0, 0 };
+  for (uint8_t i = 0; i < 3; i++) hitung[voteBuf[i]]++;
+
+  if (hitung[LANCAR] >= 2)      currentState = LANCAR;
+  else if (hitung[PADAT] >= 2)  currentState = PADAT;
+  else if (hitung[MACET] >= 2)  currentState = MACET;
+}
+
+// Catat hasil lengkap ke Serial Monitor (115200 baud) dalam format CSV
+void cetakLog(const float x[5], const RingkasanWindow &w) {
+  if (rtcReady) {
+    DateTime now = rtc.now();
+    char waktu[25];
+    snprintf_P(waktu, sizeof(waktu), PSTR("%02d/%02d/%04d %02d:%02d:%02d WIB"),
+               now.day(), now.month(), now.year(), now.hour(), now.minute(), now.second());
+    Serial.print(waktu);
+  } else {
+    Serial.print(F("NO_RTC"));
+  }
+
+  Serial.print(','); Serial.print(x[0], 1);
+  Serial.print(','); Serial.print(w.dbTotal3s, 1);
+  Serial.print(','); Serial.print(x[1], 1);
+  Serial.print(','); Serial.print(x[2], 1);
+  Serial.print(','); Serial.print(x[3], 2);
+  Serial.print(','); Serial.print(x[4], 2);
+  Serial.print(','); Serial.print(w.meanE, 1);
+  Serial.print(','); Serial.print(w.meanRendah, 1);
+  Serial.print(','); Serial.print(w.meanTengah, 1);
+  Serial.print(','); Serial.print(w.meanTinggi, 1);
+  Serial.print(','); Serial.print(w.stdE, 1);
+  Serial.print(','); Serial.print(w.jumlahPuncak);
+  Serial.print(','); Serial.print(w.frameSuaraDibuang);
+  Serial.print(','); Serial.print(w.adaClipping ? 1 : 0);
+  Serial.print(','); Serial.print(belief[LANCAR], 2);
+  Serial.print(','); Serial.print(belief[PADAT], 2);
+  Serial.print(','); Serial.print(belief[MACET], 2);
+  Serial.print(','); Serial.println(namaKelas(currentState));
+}
+
+// Seluruh langkah 5 dijalankan berurutan, lalu hasilnya ditampilkan
+void klasifikasiLaluLintas(const RingkasanWindow &w) {
+  float x[5];
+  hitungFitur(x);
+
+  float prob[3];
+  hitungProbabilitas(x, prob);
+  perbaruiBelief(prob);
+
+  uint8_t kandidat = pilihKandidat(x[0]);
+  terapkanHisteresis(kandidat);
+  lakukanVoting();
+
+  updateLED(currentState);
+  updateLCD();
+  cetakLog(x, w);
+}
+
+// ============================================================================
+// KUMPULKAN DATA 3 DETIK: ulangi langkah 1 sampai 4a (frame demi frame)
+// ============================================================================
+RingkasanWindow kumpulkanDataTigaDetik() {
+  unsigned long mulaiWindow = millis();
+  unsigned long mulaiDetik  = mulaiWindow;
+
+  uint16_t frameBersih = 0, jumlahPuncak = 0, suaraDibuang = 0, semuaFrame = 0;
+  bool adaClipping = false;
+
+  float meanE = 0.0f, m2E = 0.0f;                          // Untuk rata-rata dan sebaran energi
+  float jumlahRendah = 0.0f, jumlahTengah = 0.0f, jumlahTinggi = 0.0f;
+  double energiSemua = 0.0;
+  uint8_t frameBersih1s = 0;
+
+  while (millis() - mulaiWindow < EVAL_MS) {
+    HasilFrame h = prosesSatuFrame();
+
+    if (h.terpotong) adaClipping = true;
+    energiSemua += pow(10.0, (double)h.dbTotal / 10.0);
+    semuaFrame++;
+
+    if (h.suaraManusia) {
+      suaraDibuang++;                                      // Frame dibuang
+    } else {
+      frameBersih++;                                       // Frame dipakai
+      if (h.eTotal > PEAK_FRAME_THRESH) jumlahPuncak++;
+
+      // Rata-rata berjalan dan sebaran energi (rumus Welford)
+      float selisih = h.eTotal - meanE;
+      meanE += selisih / (float)frameBersih;
+      m2E   += selisih * (h.eTotal - meanE);
+
+      jumlahRendah += h.eRendah;
+      jumlahTengah += h.eTengah;
+      jumlahTinggi += h.eTinggi;
+
+      if (frameBersih1s < 32) {
+        int16_t db10 = (int16_t)(h.dbKendaraan * 10.0f + 0.5f);
+        if (db10 < 0) db10 = 0;
+        frameDb1s[frameBersih1s++] = db10;
+      }
+    }
+
+    // Tiap 1 detik: jadikan 1 angka dB lalu simpan
+    if (millis() - mulaiDetik >= 1000UL) {
+      simpanSatuDetik(frameBersih1s);
+      frameBersih1s = 0;
+      mulaiDetik += 1000UL;
+    }
+  }
+
+  // Sisa waktu di akhir window (jika sudah >= 0,7 detik) tetap dihitung sebagai 1 detik
+  if (millis() - mulaiDetik >= 700UL) {
+    simpanSatuDetik(frameBersih1s);
+  }
+
+  RingkasanWindow w;
+  w.meanE        = meanE;
+  w.stdE         = (frameBersih > 1) ? sqrt(m2E / (float)(frameBersih - 1)) : 0.0f;
+  w.meanRendah   = (frameBersih > 0) ? (jumlahRendah / (float)frameBersih) : 0.0f;
+  w.meanTengah   = (frameBersih > 0) ? (jumlahTengah / (float)frameBersih) : 0.0f;
+  w.meanTinggi   = (frameBersih > 0) ? (jumlahTinggi / (float)frameBersih) : 0.0f;
+  w.dbTotal3s    = (semuaFrame > 0) ? (10.0f * log10((float)(energiSemua / (double)semuaFrame))) : CAL_OFFSET_DB;
+  w.jumlahPuncak      = jumlahPuncak;
+  w.frameSuaraDibuang = suaraDibuang;
+  w.adaClipping       = adaClipping;
+  return w;
+}
+
+// ============================================================================
+// PROGRAM UTAMA
+// ============================================================================
+
+// Dijalankan SEKALI saat Arduino menyala
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin();
+  Wire.setWireTimeout(25000, true);
+
+  pinMode(PIN_LED_HIJAU, OUTPUT);
+  pinMode(PIN_LED_KUNING, OUTPUT);
+  pinMode(PIN_LED_MERAH, OUTPUT);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print(F("SOUNDWATCH FINAL"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("READY (3s MODE) "));
+
+  // Uji nyala ketiga LED
+  digitalWrite(PIN_LED_HIJAU, HIGH);
+  digitalWrite(PIN_LED_KUNING, HIGH);
+  digitalWrite(PIN_LED_MERAH, HIGH);
+  delay(800);
+  digitalWrite(PIN_LED_HIJAU, LOW);
+  digitalWrite(PIN_LED_KUNING, LOW);
+  digitalWrite(PIN_LED_MERAH, LOW);
+
+  // Nyalakan RTC; setel jam bila diminta atau bila baterai RTC habis
+  if (rtc.begin()) {
+    rtcReady = true;
+    if (SETEL_JAM || rtc.lostPower()) {
+      rtc.adjust(DateTime(SET_TAHUN, SET_BULAN, SET_TANGGAL, SET_JAM, SET_MENIT, SET_DETIK));
+    }
+  } else {
+    lcd.setCursor(0, 1);
+    lcd.print(F("RTC GA KEDETEKSI"));
+    delay(800);
+  }
+
+  lcd.clear();
+  updateLCD();
+  Serial.println(F("timestamp,Leq_veh,dB_all,L90,dL,RMSSD,rQuiet,E_tot,E_low,E_mid,E_high,StdE,PeakCnt,VoiceRej,Clip,P_Lancar,P_Padat,P_Macet,Status"));
+}
+
+// Diulang TERUS-MENERUS: tiap putaran = 1 window 3 detik
+void loop() {
+  RingkasanWindow w = kumpulkanDataTigaDetik();   // Langkah 1 sampai 4a
+
+  if (filled == WIN) {                            // Sudah ada 3 detik data?
+    sudahEvaluasi = true;
+    klasifikasiLaluLintas(w);                     // Langkah 4b dan 5
+  }
+}
