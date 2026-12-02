@@ -1,0 +1,597 @@
+/*
+  ============================================================================
+  SOUNDWATCH FINAL — Sistem Deteksi Kepadatan Lalu Lintas (2 Kelas: LANCAR/MACET)
+  ============================================================================
+  Akuisisi  : fs = 4000 Hz (250 us/sampel), N = 128 (32 ms/frame, 31.25 Hz/bin)
+  Filter    : Bin 0-11 (<375 Hz) dibuang + Detektor Harmonisa Vokal + Median 1s
+  Pita Veh  : Bin 12-63 (375.0 - 1968.75 Hz) -> Konversi Parseval ke dB
+  Model     : Weighted Gaussian Softmax 2 Kelas (Parameter & Prior Dibalik)
+              + EMA + Histeresis (Prior LANCAR +40%, Prior MACET -30%)
+  Window    : 2 detik (pembaruan status setiap 2 detik)
+  Hardware  : Arduino Uno/Nano
+- MAX4466 : OUT -> A3, VCC -> 3.3V (atau 5V), GND -> GND
+- RTC DS3231 & LCD I2C (0x27) : SDA -> A4, SCL -> A5, VCC -> 5V, GND -> GND
+- LED Indikator : Hijau -> D7 (LANCAR), Merah -> D10 (MACET)
+*/
+
+// ============================================================================
+// [ 1. PENGATURAN WAKTU RTC WIB ]
+// ============================================================================
+const bool SETEL_JAM = false;   // Ubah ke true untuk menyamakan jam, lalu kembalikan ke false
+
+const int SET_TANGGAL = 2;
+const int SET_BULAN   = 12;
+const int SET_TAHUN   = 2026;
+
+const int SET_JAM     = 22;
+const int SET_MENIT   = 15;
+const int SET_DETIK   = 0;
+// ============================================================================
+
+// ============================================================================
+// [ 2. KALIBRASI AKUSTIK & FILTER SUARA MANUSIA ]
+// ============================================================================
+const float CAL_OFFSET_DB     = 44.0f;  // Offset kalibrasi pembacaan ADC ke dB
+const float RMS_FLOOR         = 1.0f;   // Batas bawah RMS agar log10 aman
+const float NOISE_FLOOR_DB    = 55.0f;  // Ambang kebisingan jalan sepi (otomatis LANCAR)
+const float QUIET_THRESH_DB   = 64.0f;  // Ambang jeda hening antar kendaraan (r_quiet)
+const float PEAK_FRAME_THRESH = 180.0f; // Ambang lonjakan energi spektral per frame
+
+// Filter Anti-Suara/Teriakan Manusia
+const float VOICE_PEAK_RATIO  = 0.42f;  // Rasio dominasi 4 harmonisa vokal (187.5-1500 Hz)
+const float VOICE_MIN_MAG     = 18.0f;  // Energi minimum pita vokal agar noise sepi tidak diblokir
+// ============================================================================
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+#include <math.h>
+#include <avr/pgmspace.h>
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+RTC_DS3231 rtc;
+
+// Definisi Pin Hardware
+const uint8_t MIC_PIN       = A3;
+const uint8_t PIN_LED_HIJAU = 7;
+const uint8_t PIN_LED_MERAH = 10;
+
+// Parameter FFT & Jendela Waktu (2 Detik)
+const uint16_t FFT_N            = 128;
+const uint16_t SAMPLE_PERIOD_US = 250;    // 4000 Hz -> interval 250 mikrodetik
+const unsigned long EVAL_MS     = 2000UL; // Evaluasi setiap 2 detik
+const uint8_t  WIN              = 2;      // Jendela memori 2 detik
+
+// Pemetaan Bin Frekuensi (Resolusi 31.25 Hz/bin)
+const uint8_t BIN_SUB_RUMB    = 2;  // 62.5 Hz   (getaran rendah mesin/knalpot)
+const uint8_t BIN_VOCAL_START = 6;  // 187.5 Hz  (batas bawah analisis harmonisa vokal)
+const uint8_t BIN_VOCAL_END   = 48; // 1500.0 Hz (batas atas analisis forman teriakan)
+
+const uint8_t BIN_VEH_START   = 12; // 375.0 Hz  (batas bawah energi kendaraan)
+const uint8_t BIN_LOW_END     = 25; // 781.25 Hz (sub-pita rendah: dominan mesin)
+const uint8_t BIN_MID_END     = 44; // 1375.0 Hz (sub-pita tengah: ban & lalu lintas)
+const uint8_t BIN_VEH_END     = 63; // 1968.75 Hz (sub-pita tinggi: gesekan & klakson)
+
+enum TrafficClass : uint8_t { LANCAR = 0, MACET = 1 };
+
+// Tabel Sinus Q14 (128 titik) di Flash PROGMEM
+const int16_t SIN_Q14[128] PROGMEM = {
+      0,   804,  1606,  2404,  3196,  3981,  4756,  5520,
+   6270,  7005,  7723,  8423,  9102,  9760, 10394, 11003,
+  11585, 12140, 12665, 13160, 13623, 14053, 14449, 14811,
+  15137, 15426, 15679, 15893, 16069, 16207, 16305, 16364,
+  16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426,
+  15137, 14811, 14449, 14053, 13623, 13160, 12665, 12140,
+  11585, 11003, 10394,  9760,  9102,  8423,  7723,  7005,
+   6270,  5520,  4756,  3981,  3196,  2404,  1606,   804,
+      0,  -804, -1606, -2404, -3196, -3981, -4756, -5520,
+  -6270, -7005, -7723, -8423, -9102, -9760,-10394,-11003,
+ -11585,-12140,-12665,-13160,-13623,-14053,-14449,-14811,
+ -15137,-15426,-15679,-15893,-16069,-16207,-16305,-16364,
+ -16384,-16364,-16305,-16207,-16069,-15893,-15679,-15426,
+ -15137,-14811,-14449,-14053,-13623,-13160,-12665,-12140,
+ -11585,-11003,-10394, -9760, -9102, -8423, -7723, -7005,
+  -6270, -5520, -4756, -3981, -3196, -2404, -1606,  -804
+};
+
+// Tabel Hamming Window Q15 (setengah simetris 64 titik) di Flash PROGMEM
+const uint16_t HAMMING_Q15[64] PROGMEM = {
+   2621,  2630,  2658,  2704,  2769,  2852,  2953,  3072,
+   3209,  3364,  3536,  3726,  3932,  4155,  4394,  4649,
+   4919,  5204,  5503,  5816,  6142,  6480,  6830,  7191,
+   7563,  7944,  8334,  8733,  9139,  9551,  9970, 10394,
+  10821, 11252, 11686, 12121, 12556, 12992, 13426, 13858,
+  14288, 14713, 15134, 15549, 15958, 16359, 16752, 17137,
+  17511, 17875, 18228, 18569, 18897, 19211, 19512, 19798,
+  20069, 20324, 20563, 20786, 20991, 21179, 21349, 21501
+};
+
+// Matriks Parameter Gaussian Softmax [2 Kelas][5 Fitur]: {Leq, L90, dL, RMSSD, r_quiet}
+// Posisi parameter LANCAR dan MACET dibalik dari versi sebelumnya
+const float MU[2][5] PROGMEM = {
+  { 67.8f, 64.7f, 4.6f, 3.00f, 0.21f }, // LANCAR (dibalik)
+  { 68.2f, 66.1f, 3.3f, 1.73f, 0.14f }  // MACET  (dibalik)
+};
+
+const float SIGMA[2][5] PROGMEM = {
+  { 4.40f, 3.70f, 2.40f, 0.96f, 0.25f }, // LANCAR (dibalik)
+  { 3.30f, 3.30f, 1.30f, 0.87f, 0.27f }  // MACET  (dibalik)
+};
+
+// Bobot tinggi pada RMSSD (1.60) dan dL (1.35)
+const float WEIGHT[5] PROGMEM = { 0.75f, 0.85f, 1.35f, 1.60f, 0.85f };
+const float LANCAR_PRIOR_LOG  =  0.3365f; // Penguatan prior LANCAR +40% (ln(1.40))
+const float MACET_PRIOR_LOG   = -0.3567f; // Pengurangan prior MACET -30% (ln(0.70))
+const float BETA_EMA          =  0.55f;
+const float HYSTERESIS        =  0.10f;
+
+// Buffer FFT Fixed-Point 16-bit (512 byte RAM)
+int16_t vReal[FFT_N];
+int16_t vImag[FFT_N];
+
+// Buffer dB frame bersih dalam 1 detik untuk median trimming
+int16_t frameDb1s[32];
+
+// Ring buffer dB kendaraan x10 (2 detik)
+uint16_t ring[WIN];
+uint8_t pos = 0, filled = 0;
+
+// State Klasifikasi & EMA (2 Kelas)
+float belief[2]      = { 0.50f, 0.50f };
+bool beliefInit      = false;
+uint8_t emaState     = LANCAR;
+uint8_t currentState = LANCAR;
+
+float latestDbVeh    = CAL_OFFSET_DB;
+bool rtcReady        = false;
+bool sudahEvaluasi   = false;
+
+const char* getClassName(uint8_t c) {
+  if (c == LANCAR) return "LANCAR";
+  return "MACET";
+}
+
+// ---------------- Fixed-Point Radix-2 FFT (N = 128, Q14) ----------------
+void computeFFT() {
+  uint16_t j = 0;
+  for (uint16_t i = 0; i < FFT_N - 1; i++) {
+    if (i < j) {
+      int16_t tr = vReal[i]; vReal[i] = vReal[j]; vReal[j] = tr;
+      int16_t ti = vImag[i]; vImag[i] = vImag[j]; vImag[j] = ti;
+    }
+    uint16_t k = FFT_N >> 1;
+    while (k <= j) {
+      j -= k;
+      k >>= 1;
+    }
+    j += k;
+  }
+
+  for (uint16_t len = 2; len <= FFT_N; len <<= 1) {
+    uint16_t halfLen = len >> 1;
+    uint16_t step    = FFT_N / len;
+
+    for (uint16_t i = 0; i < FFT_N; i += len) {
+      uint16_t angleIdx = 0;
+      for (uint16_t k = 0; k < halfLen; k++) {
+        int32_t wR = (int16_t)pgm_read_word(&SIN_Q14[(angleIdx + 32) & 127]);
+        int32_t wI = -(int16_t)pgm_read_word(&SIN_Q14[angleIdx & 127]);
+        angleIdx += step;
+
+        uint16_t evenIdx = i + k;
+        uint16_t oddIdx  = evenIdx + halfLen;
+
+        int32_t oddR = vReal[oddIdx];
+        int32_t oddI = vImag[oddIdx];
+
+        int16_t tR = (int16_t)((wR * oddR - wI * oddI) >> 14);
+        int16_t tI = (int16_t)((wR * oddI + wI * oddR) >> 14);
+
+        int16_t evenR = vReal[evenIdx];
+        int16_t evenI = vImag[evenIdx];
+
+        vReal[oddIdx]  = (evenR - tR) >> 1;
+        vImag[oddIdx]  = (evenI - tI) >> 1;
+        vReal[evenIdx] = (evenR + tR) >> 1;
+        vImag[evenIdx] = (evenI + tI) >> 1;
+      }
+    }
+  }
+}
+
+// ---------------- Akuisisi 1 Frame FFT (32 ms) + Deteksi Suara Manusia ----------------
+void processSingleFrame(float &dbVeh, float &dbAll, float &eTotal, float &eLow, float &eMid, float &eHigh, bool &clipped, bool &isVoice) {
+  unsigned long nextSample = micros();
+  int32_t sumRaw = 0;
+  clipped = false;
+
+  for (uint16_t i = 0; i < FFT_N; i++) {
+    while ((long)(micros() - nextSample) < 0L) {}
+    nextSample += SAMPLE_PERIOD_US;
+
+    int16_t raw = analogRead(MIC_PIN);
+    if (raw <= 2 || raw >= 1021) clipped = true;
+    vReal[i] = raw;
+    sumRaw += raw;
+  }
+
+  int16_t dcMean = (int16_t)(sumRaw / FFT_N);
+  uint32_t sumSqAll = 0;
+  for (uint16_t i = 0; i < FFT_N; i++) {
+    int32_t ac = (int32_t)vReal[i] - dcMean;
+    sumSqAll += (uint32_t)(ac * ac);
+
+    uint8_t sym = (i < 64) ? i : (127 - i);
+    int32_t win = pgm_read_word(&HAMMING_Q15[sym]);
+    vReal[i] = (int16_t)((ac * win) >> 11);
+    vImag[i] = 0;
+  }
+
+  float rmsAll = sqrt((float)sumSqAll / (float)FFT_N);
+  if (rmsAll < RMS_FLOOR) rmsAll = RMS_FLOOR;
+  dbAll = CAL_OFFSET_DB + 20.0f * log10(rmsAll);
+
+  computeFFT();
+
+  float rSub = (float)vReal[BIN_SUB_RUMB];
+  float iSub = (float)vImag[BIN_SUB_RUMB];
+  float magSub = sqrt(rSub * rSub + iSub * iSub) * 0.125f;
+
+  float sumVocalMag = 0.0f;
+  float top1 = 0.0f, top2 = 0.0f, top3 = 0.0f, top4 = 0.0f;
+
+  for (uint8_t b = BIN_VOCAL_START; b <= BIN_VOCAL_END; b++) {
+    float r = (float)vReal[b];
+    float im = (float)vImag[b];
+    float mag = sqrt(r * r + im * im) * 0.125f;
+    sumVocalMag += mag;
+
+    if (mag > top1) {
+      top4 = top3; top3 = top2; top2 = top1; top1 = mag;
+    } else if (mag > top2) {
+      top4 = top3; top3 = top2; top2 = mag;
+    } else if (mag > top3) {
+      top4 = top3; top3 = mag;
+    } else if (mag > top4) {
+      top4 = mag;
+    }
+  }
+
+  float peakRatio = (sumVocalMag > 0.001f) ? ((top1 + top2 + top3 + top4) / sumVocalMag) : 0.0f;
+  isVoice = (sumVocalMag > VOICE_MIN_MAG) && (peakRatio > VOICE_PEAK_RATIO) && (magSub < sumVocalMag * 0.18f);
+
+  eLow = 0.0f; eMid = 0.0f; eHigh = 0.0f;
+  float sumMagSqVeh = 0.0f;
+
+  for (uint8_t b = BIN_VEH_START; b <= BIN_VEH_END; b++) {
+    float r = (float)vReal[b];
+    float im = (float)vImag[b];
+    float magSq = r * r + im * im;
+    sumMagSqVeh += magSq;
+
+    float mag = sqrt(magSq) * 0.125f;
+    if (b <= BIN_LOW_END)      eLow += mag;
+    else if (b <= BIN_MID_END) eMid += mag;
+    else                       eHigh += mag;
+  }
+  eTotal = eLow + eMid + eHigh;
+
+  float rmsVeh = sqrt(sumMagSqVeh / 48.91f);
+  if (rmsVeh < RMS_FLOOR) rmsVeh = RMS_FLOOR;
+  dbVeh = CAL_OFFSET_DB + 20.0f * log10(rmsVeh);
+}
+
+// ---------------- Median Trimming 1 Detik ----------------
+float getRobustSecondDb(int16_t *arr, uint8_t count) {
+  if (count == 0) return latestDbVeh;
+
+  for (uint8_t i = 1; i < count; i++) {
+    int16_t key = arr[i];
+    int8_t j = i - 1;
+    while (j >= 0 && arr[j] > key) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = key;
+  }
+
+  return (float)arr[count / 2] * 0.1f;
+}
+
+// ---------------- Ekstraksi 5 Fitur Akustik (2 Detik) ----------------
+void extractDbFeatures(float x[5]) {
+  float energySum = 0.0f;
+  uint8_t quietCount = 0;
+  float diffSqSum = 0.0f;
+  float prevDb = 0.0f;
+
+  for (uint8_t i = 0; i < WIN; i++) {
+    uint16_t val10 = ring[(pos + i) % WIN];
+    vReal[i] = (int16_t)val10;
+
+    float db = (float)val10 * 0.1f;
+    energySum += pow(10.0f, db / 10.0f);
+    if (db < QUIET_THRESH_DB) quietCount++;
+
+    if (i > 0) {
+      float d = db - prevDb;
+      diffSqSum += d * d;
+    }
+    prevDb = db;
+  }
+
+  for (uint8_t i = 1; i < WIN; i++) {
+    int16_t key = vReal[i];
+    int8_t j = i - 1;
+    while (j >= 0 && vReal[j] > key) {
+      vReal[j + 1] = vReal[j];
+      j--;
+    }
+    vReal[j + 1] = key;
+  }
+
+  float l90 = (float)vReal[0] * 0.1f;
+  float l10 = (float)vReal[WIN - 1] * 0.1f;
+
+  x[0] = 10.0f * log10(energySum / (float)WIN); // Leq (dB)
+  x[1] = l90;                                   // L90 (dB)
+  x[2] = l10 - l90;                             // dL (dB)
+  x[3] = sqrt(diffSqSum / (float)(WIN - 1));    // RMSSD (dB)
+  x[4] = (float)quietCount / (float)WIN;        // r_quiet
+}
+
+// ---------------- Kontrol LED & LCD ----------------
+void updateLED(uint8_t state) {
+  digitalWrite(PIN_LED_HIJAU, state == LANCAR ? HIGH : LOW);
+  digitalWrite(PIN_LED_MERAH, state == MACET  ? HIGH : LOW);
+}
+
+void updateLCD() {
+  char strDb[8];
+  dtostrf(latestDbVeh, 4, 1, strDb);
+
+  char barisAtas[17];
+  char barisBawah[17];
+
+  if (!sudahEvaluasi) {
+    uint8_t sisaDetik = WIN - filled;
+    snprintf_P(barisAtas, sizeof(barisAtas), PSTR("WAIT %2us %5sdB"), sisaDetik, strDb);
+  } else {
+    snprintf_P(barisAtas, sizeof(barisAtas), PSTR("%-8s %5sdB"), getClassName(currentState), strDb);
+  }
+
+  if (rtcReady) {
+    DateTime now = rtc.now();
+    if (Wire.getWireTimeoutFlag()) {
+      Wire.clearWireTimeoutFlag();
+      snprintf_P(barisBawah, sizeof(barisBawah), PSTR("RTC I2C ERROR   "));
+    } else {
+      snprintf_P(barisBawah, sizeof(barisBawah), PSTR("%02d/%02d/%04d %02d:%02d"),
+                 now.day(), now.month(), now.year(),
+                 now.hour(), now.minute());
+    }
+  } else {
+    snprintf_P(barisBawah, sizeof(barisBawah), PSTR("RTC GA KEDETEKSI"));
+  }
+
+  lcd.setCursor(0, 0);
+  lcd.print(barisAtas);
+  lcd.setCursor(0, 1);
+  lcd.print(barisBawah);
+}
+
+// ---------------- Evaluasi Klasifikasi Gaussian Softmax (2 Kelas) ----------------
+void evaluateTraffic(float meanETot, float meanELow, float meanEMid, float meanEHigh, float stdE, uint16_t peakCnt, uint16_t voiceRej, bool anyClip, float dbAll2s) {
+  float x[5];
+  extractDbFeatures(x);
+
+  float logLikelihood[2];
+  float maxLogL = -1e30f;
+
+  for (uint8_t c = 0; c < 2; c++) {
+    float d2 = 0.0f;
+    for (uint8_t i = 0; i < 5; i++) {
+      float muVal    = pgm_read_float(&MU[c][i]);
+      float sigmaVal = pgm_read_float(&SIGMA[c][i]);
+      float wVal     = pgm_read_float(&WEIGHT[i]);
+      float z = (x[i] - muVal) / sigmaVal;
+      d2 += wVal * z * z;
+    }
+    logLikelihood[c] = -0.5f * d2;
+    if (c == LANCAR) {
+      logLikelihood[c] += LANCAR_PRIOR_LOG; // Penguatan prior LANCAR +40%
+    } else {
+      logLikelihood[c] += MACET_PRIOR_LOG;  // Pengurangan prior MACET -30%
+    }
+    if (logLikelihood[c] > maxLogL) maxLogL = logLikelihood[c];
+  }
+
+  float sumExp = 0.0f;
+  float prob[2];
+  for (uint8_t c = 0; c < 2; c++) {
+    prob[c] = exp(logLikelihood[c] - maxLogL);
+    sumExp += prob[c];
+  }
+  for (uint8_t c = 0; c < 2; c++) {
+    prob[c] /= sumExp;
+  }
+
+  if (!beliefInit) {
+    for (uint8_t c = 0; c < 2; c++) belief[c] = prob[c];
+    beliefInit = true;
+  } else {
+    for (uint8_t c = 0; c < 2; c++) {
+      belief[c] = BETA_EMA * prob[c] + (1.0f - BETA_EMA) * belief[c];
+    }
+  }
+
+  uint8_t candidate = LANCAR;
+  if (x[0] <= NOISE_FLOOR_DB) {
+    candidate = LANCAR;
+  } else if (belief[MACET] > belief[LANCAR]) {
+    candidate = MACET;
+  }
+
+  if (candidate != emaState && (belief[candidate] - belief[emaState]) > HYSTERESIS) {
+    emaState = candidate;
+  }
+
+  currentState = emaState;
+
+  updateLED(currentState);
+  updateLCD();
+
+  if (rtcReady) {
+    DateTime now = rtc.now();
+    char timestamp[25];
+    snprintf_P(timestamp, sizeof(timestamp), PSTR("%02d/%02d/%04d %02d:%02d:%02d WIB"),
+               now.day(), now.month(), now.year(),
+               now.hour(), now.minute(), now.second());
+    Serial.print(timestamp);
+  } else {
+    Serial.print(F("NO_RTC"));
+  }
+
+  Serial.print(','); Serial.print(x[0], 1);
+  Serial.print(','); Serial.print(dbAll2s, 1);
+  Serial.print(','); Serial.print(x[1], 1);
+  Serial.print(','); Serial.print(x[2], 1);
+  Serial.print(','); Serial.print(x[3], 2);
+  Serial.print(','); Serial.print(x[4], 2);
+  Serial.print(','); Serial.print(meanETot, 1);
+  Serial.print(','); Serial.print(meanELow, 1);
+  Serial.print(','); Serial.print(meanEMid, 1);
+  Serial.print(','); Serial.print(meanEHigh, 1);
+  Serial.print(','); Serial.print(stdE, 1);
+  Serial.print(','); Serial.print(peakCnt);
+  Serial.print(','); Serial.print(voiceRej);
+  Serial.print(','); Serial.print(anyClip ? 1 : 0);
+  Serial.print(','); Serial.print(belief[LANCAR], 2);
+  Serial.print(','); Serial.print(belief[MACET], 2);
+  Serial.print(','); Serial.println(getClassName(currentState));
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin();
+  Wire.setWireTimeout(25000, true);
+
+  pinMode(PIN_LED_HIJAU, OUTPUT);
+  pinMode(PIN_LED_MERAH, OUTPUT);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print(F("SOUNDWATCH FINAL"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("LC +40% | MC-30%"));
+
+  digitalWrite(PIN_LED_HIJAU, HIGH);
+  digitalWrite(PIN_LED_MERAH, HIGH);
+  delay(800);
+  digitalWrite(PIN_LED_HIJAU, LOW);
+  digitalWrite(PIN_LED_MERAH, LOW);
+
+  if (rtc.begin()) {
+    rtcReady = true;
+    if (SETEL_JAM || rtc.lostPower()) {
+      rtc.adjust(DateTime(SET_TAHUN, SET_BULAN, SET_TANGGAL, SET_JAM, SET_MENIT, SET_DETIK));
+    }
+  } else {
+    lcd.setCursor(0, 1);
+    lcd.print(F("RTC GA KEDETEKSI"));
+    delay(800);
+  }
+
+  lcd.clear();
+  updateLCD();
+  Serial.println(F("timestamp,Leq_veh,dB_all,L90,dL,RMSSD,rQuiet,E_tot,E_low,E_mid,E_high,StdE,PeakCnt,VoiceRej,Clip,P_Lancar,P_Macet,Status"));
+}
+
+void loop() {
+  unsigned long winStart = millis();
+  unsigned long secStart = winStart;
+
+  uint16_t cleanFrames2s = 0;
+  uint16_t peakCount2s   = 0;
+  uint16_t voiceRej2s    = 0;
+  bool anyClip2s         = false;
+
+  float meanE = 0.0f, m2E = 0.0f;
+  float sumLow = 0.0f, sumMid = 0.0f, sumHigh = 0.0f;
+  double energyAll2s = 0.0;
+  uint16_t countAll2s = 0;
+
+  uint8_t cleanCount1s = 0;
+
+  while (millis() - winStart < EVAL_MS) {
+    float dbVeh, dbAll, eTot, eL, eM, eH;
+    bool clip, isVoice;
+    processSingleFrame(dbVeh, dbAll, eTot, eL, eM, eH, clip, isVoice);
+
+    if (clip) anyClip2s = true;
+    energyAll2s += pow(10.0, (double)dbAll / 10.0);
+    countAll2s++;
+
+    if (isVoice) {
+      voiceRej2s++;
+    } else {
+      cleanFrames2s++;
+      if (eTot > PEAK_FRAME_THRESH) peakCount2s++;
+
+      float delta = eTot - meanE;
+      meanE += delta / (float)cleanFrames2s;
+      m2E += delta * (eTot - meanE);
+
+      sumLow  += eL;
+      sumMid  += eM;
+      sumHigh += eH;
+
+      if (cleanCount1s < 32) {
+        int16_t db10 = (int16_t)(dbVeh * 10.0f + 0.5f);
+        if (db10 < 0) db10 = 0;
+        frameDb1s[cleanCount1s++] = db10;
+      }
+    }
+
+    if (millis() - secStart >= 1000UL) {
+      float robustDb1s = getRobustSecondDb(frameDb1s, cleanCount1s);
+      latestDbVeh = robustDb1s;
+
+      int16_t scaled10 = (int16_t)(robustDb1s * 10.0f + 0.5f);
+      if (scaled10 < 0) scaled10 = 0;
+      ring[pos] = (uint16_t)scaled10;
+      pos = (pos + 1) % WIN;
+      if (filled < WIN) filled++;
+
+      updateLCD();
+
+      cleanCount1s = 0;
+      secStart += 1000UL;
+    }
+  }
+
+  if (millis() - secStart >= 700UL) {
+    float robustDbRem = getRobustSecondDb(frameDb1s, cleanCount1s);
+    latestDbVeh = robustDbRem;
+
+    int16_t scaled10 = (int16_t)(robustDbRem * 10.0f + 0.5f);
+    if (scaled10 < 0) scaled10 = 0;
+    ring[pos] = (uint16_t)scaled10;
+    pos = (pos + 1) % WIN;
+    if (filled < WIN) filled++;
+    updateLCD();
+  }
+
+  float stdE     = (cleanFrames2s > 1) ? sqrt(m2E / (float)(cleanFrames2s - 1)) : 0.0f;
+  float meanLow  = (cleanFrames2s > 0) ? (sumLow / (float)cleanFrames2s) : 0.0f;
+  float meanMid  = (cleanFrames2s > 0) ? (sumMid / (float)cleanFrames2s) : 0.0f;
+  float meanHigh = (cleanFrames2s > 0) ? (sumHigh / (float)cleanFrames2s) : 0.0f;
+  float dbAll2s  = (countAll2s > 0)    ? (10.0f * log10((float)(energyAll2s / (double)countAll2s))) : CAL_OFFSET_DB;
+
+  if (filled == WIN) {
+    sudahEvaluasi = true;
+    evaluateTraffic(meanE, meanLow, meanMid, meanHigh, stdE, peakCount2s, voiceRej2s, anyClip2s, dbAll2s);
+  }
+}
